@@ -165,8 +165,10 @@ public:
         // 顶部预留 20px 标题栏, 图片区域按 maxWidth/maxHeight 等比缩放
         int imgY = 20;
         int imgH = H - imgY - 14;
-        // maxWidth/maxHeight 等比缩放到区域内, 默认 top_left 对齐
-        bool ok = tft.drawJpg(jpgBuf, len, 0, imgY, W, imgH);
+        // 关键: scale_x/scale_y 都传 0 才会触发 LovyanGFX 自动等比缩放
+        // (传默认 scale_x=1 会导致 zoom 固定 1.0, 图片按原尺寸只显示左上角!)
+        tft.setTextDatum(textdatum_t::top_left);
+        bool ok = tft.drawJpg(jpgBuf, len, 0, imgY, W, imgH, 0, 0, 0.0f, 0.0f);
 
         // 顶部标题栏: 解码后的文件名 + 页码
         tft.fillRect(0, 0, W, 20, 0x0000);
@@ -174,7 +176,8 @@ public:
         String name = urlDecode(files[index]);
         char title[24];
         snprintf(title, sizeof(title), "%d/%d", index + 1, (int)files.size());
-        tft.drawString(title, 4, 2);
+        tft.setTextDatum(textdatum_t::top_left);   // drawJpg 可能改了对齐, 这里重设
+        tft.drawString(title, 8, 2);                // x=8, 避免靠边被裁
         // 文件名可能很长, 截断显示
         tft.setTextColor(0xFFFF, 0x0000);
         int maxChars = (W - 90) / 9;

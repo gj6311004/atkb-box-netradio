@@ -72,7 +72,8 @@ static std::vector<RadioItem> radios = {
     {"Nice FM",      fmUrl(20033)},
     {"893音乐广播",  fmUrl(4846)},
     // HLS/m3u8 测试台 (AAC in TS, 需要 PSRAM)
-    {"CCTV1测试HLS", "https://piccpndali.v.myalicdn.com/audio/cctv1_2.m3u8"},
+    // 用 http 而非 https: ESP32 的 TLS 握手在内存紧张时易失败, 该CDN的http同样可用
+    {"CCTV1测试HLS", "http://piccpndali.v.myalicdn.com/audio/cctv1_2.m3u8"},
 };
 int curIndex = 0;
 

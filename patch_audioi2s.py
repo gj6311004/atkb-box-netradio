@@ -151,5 +151,28 @@ elif "[PATCH5]" in src:
 else:
     print("[patch] WARNING: patch5 target not found", file=sys.stderr)
 
+# ---- 补丁6: 打印 setSampleRate 各步返回值 ----
+# 库忽略了 I2Sstop / reconfig / I2Sstart 的返回值, 时钟切换失败时毫无痕迹,
+# 表现为一直停在初始化时的 44100Hz -> 48k 流播放变慢变调(0.92倍)。
+NEEDLE6 = """    m_i2s_std_cfg.clk_cfg.sample_rate_hz = sampRate;
+    I2Sstop(0);
+    i2s_channel_reconfig_std_clock(m_i2s_tx_handle, &m_i2s_std_cfg.clk_cfg);
+    I2Sstart(0);"""
+
+PATCH6 = """    m_i2s_std_cfg.clk_cfg.sample_rate_hz = sampRate;
+    esp_err_t sr_e1 = I2Sstop(0);
+    esp_err_t sr_e2 = i2s_channel_reconfig_std_clock(m_i2s_tx_handle, &m_i2s_std_cfg.clk_cfg);
+    esp_err_t sr_e3 = I2Sstart(0);
+    AUDIO_INFO("setSampleRate %lu Hz (stop %d, reconfig %d, start %d)",
+               (long unsigned int)sampRate, (int)sr_e1, (int)sr_e2, (int)sr_e3);"""
+
+if NEEDLE6 in src:
+    src = src.replace(NEEDLE6, PATCH6, 1)
+    print("[patch] patch6 applied")
+elif "[patch6]" in src or "sr_e2" in src:
+    print("[patch] patch6 already applied")
+else:
+    print("[patch] WARNING: patch6 target not found", file=sys.stderr)
+
 open(path, "w", encoding="utf-8").write(src)
 print("[patch] done")

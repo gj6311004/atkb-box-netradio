@@ -373,6 +373,31 @@ void initHardware() {
     Wire.begin(ATK_I2C_SDA, ATK_I2C_SCL);
     atk_io.begin();                       // 功放 + 背光打开, 探测音频芯片
 
+    // ---- 音频通路自检 (只读, 不改任何寄存器) ----
+    // XL9555 的 P0.5 读出来一直是 0, 所以 ES8311 初始化被跳过。
+    // 这里直接在 I2C 上探一下 0x18 有没有应答, 判断板子到底是
+    // "ES8311 编解码器" 还是 "直连 I2S 功放", 音量问题要靠这个结论定性。
+    {
+        Wire.beginTransmission(ATK_ES8311_ADDR);
+        uint8_t ack = (Wire.endTransmission() == 0) ? 1 : 0;
+        uint8_t r00 = 0, r31 = 0, r32 = 0;
+        if (ack) {
+            uint8_t regs[3] = {0x00, 0x31, 0x32};
+            uint8_t vals[3] = {0, 0, 0};
+            for (int i = 0; i < 3; i++) {
+                Wire.beginTransmission(ATK_ES8311_ADDR);
+                Wire.write(regs[i]);
+                if (Wire.endTransmission(false) == 0 &&
+                    Wire.requestFrom((uint8_t)ATK_ES8311_ADDR, (uint8_t)1) == 1) {
+                    vals[i] = Wire.read();
+                }
+            }
+            r00 = vals[0]; r31 = vals[1]; r32 = vals[2];
+        }
+        Serial.printf("[AUD] XL9555_ES8311=%d  I2C18_ack=%d  reg00=%02X reg31=%02X reg32=%02X\n",
+                      (int)atk_io.hasES8311(), (int)ack, r00, r31, r32);
+    }
+
     // 读取保存的屏幕方向
     prefs.begin("netradio", true);
     screenRotation = prefs.getInt("rotation", ATK_DEFAULT_ROTATION);  // 沿用已保存的横屏
@@ -396,11 +421,22 @@ void initHardware() {
     audio.setPinout(ATK_I2S_BCLK, ATK_I2S_LRC, ATK_I2S_DOUT);
 
     // 读取音量 (namespace "admin"); 亮屏时间已移除, 屏幕恒常亮
-    prefs.begin(ADMIN_NS, true);
-    curVolume = prefs.getInt("volume", curVolume);
-    prefs.end();
+    prefs.begin(ADMIN_NS, false);
+    int  storedVol = prefs.getInt("volume", curVolume);
+    bool volFixed  = prefs.getBool("volfix", false);
+    curVolume = storedVol;
     if (curVolume < 0 || curVolume > 21) curVolume = 15;
+    // 一次性音量修正: 之前存在 NVS 里的音量偏低(每格是平方曲线, 15/21 只有 51% 电平),
+    // 这里只修正一次并置标记, 之后用户按 K1/K2 调的档位照旧保存, 不会被每次开机覆盖。
+    if (!volFixed) {
+        curVolume = 21;
+        prefs.putInt("volume", curVolume);
+        prefs.putBool("volfix", true);
+    }
+    prefs.end();
     audio.setVolume(curVolume);
+    Serial.printf("[AUD] volume stored=%d applied=%d max=%d\n",
+                  storedVol, curVolume, (int)audio.maxVolume());
 
     // 载入自定义电台, 接在内置电台后面
     admin.loadCustomStations();

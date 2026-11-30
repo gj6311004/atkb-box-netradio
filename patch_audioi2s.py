@@ -302,5 +302,46 @@ elif NEEDLE9B in src:
 else:
     print("[patch] WARNING: patch9b target not found", file=sys.stderr)
 
+# ---- 补丁10: 电平统计 (定位"声音特别小") ----
+# 每 5 秒输出一次: 解码后的峰值(原始 16bit) 与 经过音量系数后的峰值(实际写进 I2S 的值)。
+#   raw 已接近 32767, out 很小  -> 是音量系数/硬件增益问题
+#   raw 本身就小                -> 是音源/解码输出电平低, 需要软件增益
+NEEDLE10 = """int32_t Audio::Gain(int16_t s[2]) {
+    int32_t v[2];
+
+    /* important: these multiplications must all be signed ints, or the result will be invalid */
+    v[LEFTCHANNEL] = s[LEFTCHANNEL] * m_limit_left;
+    v[RIGHTCHANNEL] = s[RIGHTCHANNEL] * m_limit_right;
+"""
+
+PATCH10 = """int32_t Audio::Gain(int16_t s[2]) {
+    int32_t v[2];
+
+    /* important: these multiplications must all be signed ints, or the result will be invalid */
+    v[LEFTCHANNEL] = s[LEFTCHANNEL] * m_limit_left;
+    v[RIGHTCHANNEL] = s[RIGHTCHANNEL] * m_limit_right;
+    {   // [PATCH10] 电平统计: 解码峰值 vs 实际输出峰值
+        static int32_t p10_raw = 0, p10_out = 0;
+        static uint32_t p10_t0 = 0;
+        int32_t a = abs((int)s[LEFTCHANNEL]); if(a > p10_raw) p10_raw = a;
+        int32_t b = abs((int)v[LEFTCHANNEL]); if(b > p10_out) p10_out = b;
+        uint32_t n10 = millis();
+        if(p10_t0 == 0) p10_t0 = n10;
+        if(n10 - p10_t0 >= 5000) {
+            AUDIO_INFO("level raw %ld out %ld (of 32767) vol %d/%d",
+                       (long)p10_raw, (long)p10_out, (int)m_vol, (int)m_vol_steps);
+            p10_raw = 0; p10_out = 0; p10_t0 = n10;
+        }
+    }
+"""
+
+if "[PATCH10]" in src:
+    print("[patch] patch10 already applied")
+elif NEEDLE10 in src:
+    src = src.replace(NEEDLE10, PATCH10, 1)
+    print("[patch] patch10 applied")
+else:
+    print("[patch] WARNING: patch10 target not found", file=sys.stderr)
+
 open(path, "w", encoding="utf-8").write(src)
 print("[patch] done")

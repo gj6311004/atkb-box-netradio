@@ -214,5 +214,93 @@ elif NEEDLE7 in src:
 else:
     print("[patch] WARNING: patch7 target not found", file=sys.stderr)
 
+# ---- 补丁9: TS 直播流每次只搬 1 个 188 字节包, 吞吐被主循环频率限死 ----
+# 原实现: processWebStreamTS() 里读一次 _client->read() 就处理 1 个 TS 包然后返回,
+# 上限 = 188 字节 x loop 频率. 主循环约 60 次/秒时只有 ~11 KB/s (~90 kbps),
+# 而 CCTV 这类 m3u8/AAC 流需要 124 kbps -> 持续欠载 -> DMA 补零 ->
+# 声音变慢、发闷、每段 10 秒的内容要 13.3 秒才播完 (i2s out 恒定 36kHz 而不是 48kHz)。
+# 64kbps 的 MP3 台因为有余量所以一直正常, 正好解释"只有 m3u8 慢"。
+# 改为一次尽量多搬(最多 96 包), 直到无数据或缓冲快满, 并打印实际输入吞吐。
+NEEDLE9 = """    availableBytes = _client->available();
+    if(availableBytes) {
+        uint8_t readedBytes = 0;
+        if(m_f_chunked) chunkSize = chunkedDataTransfer(&readedBytes);
+        int res = _client->read(ts_packet + ts_packetPtr, ts_packetsize - ts_packetPtr);
+        if(res > 0) {
+            ts_packetPtr += res;
+            byteCounter += res;
+            if(ts_packetPtr < ts_packetsize) return;
+            ts_packetPtr = 0;"""
+
+PATCH9 = """    availableBytes = _client->available();
+    if(availableBytes) {
+        uint8_t readedBytes = 0;
+        if(m_f_chunked) chunkSize = chunkedDataTransfer(&readedBytes);
+        // [PATCH9] 一次尽量多搬 TS 包, 不再受主循环频率限制
+        uint16_t ts_pkts9 = 0;
+        while(ts_pkts9 < 96) {
+            if(InBuff.freeSpace() < 1024) break;      // 缓冲快满, 交给解码器消费
+            if(_client->available() <= 0) break;
+            int res = _client->read(ts_packet + ts_packetPtr, ts_packetsize - ts_packetPtr);
+            if(res <= 0) break;
+            ts_packetPtr += res;
+            byteCounter += res;
+            if(ts_packetPtr < ts_packetsize) continue;  // 包未凑满, 继续读
+            ts_packetPtr = 0;
+            ts_pkts9++;"""
+
+if "[PATCH9]" in src:
+    print("[patch] patch9 already applied")
+elif NEEDLE9 in src:
+    src = src.replace(NEEDLE9, PATCH9, 1)
+    print("[patch] patch9 applied")
+else:
+    print("[patch] WARNING: patch9 target not found", file=sys.stderr)
+
+# 补丁9b: while 结束时打印 TS 输入吞吐; 并在读完一个分片时立刻 break
+NEEDLE9B = """            if(byteCounter == m_contentlength || byteCounter == chunkSize) {
+                f_chunkFinished = true;
+                byteCounter = 0;
+            }
+            if(byteCounter > m_contentlength) log_e("byteCounter overflow");
+        }
+    }
+    if(f_chunkFinished) {
+        if(m_f_psramFound) {"""
+
+PATCH9B = """            if(byteCounter == m_contentlength || byteCounter == chunkSize) {
+                f_chunkFinished = true;
+                byteCounter = 0;
+                break;          // [PATCH9] 本分片读完, 不要越界读下一个 chunk
+            }
+            if(byteCounter > m_contentlength) log_e("byteCounter overflow");
+        }
+        {   // [PATCH9] TS 输入吞吐
+            static uint32_t p9_pkts = 0;
+            static uint32_t p9_t0 = 0;
+            p9_pkts += ts_pkts9;
+            uint32_t p9_now = millis();
+            if(p9_t0 == 0) p9_t0 = p9_now;
+            if(p9_now - p9_t0 >= 5000) {
+                uint32_t el = p9_now - p9_t0;
+                AUDIO_INFO("ts in %lu pkt/s (%lu KB/s)",
+                           (long unsigned int)((uint64_t)p9_pkts * 1000 / el),
+                           (long unsigned int)((uint64_t)p9_pkts * 188 * 1000 / el / 1024));
+                p9_pkts = 0;
+                p9_t0 = p9_now;
+            }
+        }
+    }
+    if(f_chunkFinished) {
+        if(m_f_psramFound) {"""
+
+if "[PATCH9] TS 输入吞吐" in src:
+    print("[patch] patch9b already applied")
+elif NEEDLE9B in src:
+    src = src.replace(NEEDLE9B, PATCH9B, 1)
+    print("[patch] patch9b applied")
+else:
+    print("[patch] WARNING: patch9b target not found", file=sys.stderr)
+
 open(path, "w", encoding="utf-8").write(src)
 print("[patch] done")

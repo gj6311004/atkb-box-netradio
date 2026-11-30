@@ -511,12 +511,17 @@ void loop() {
 
     // ---- 诊断: 每 5 秒打印一次状态 (不含任何引脚操作, 不影响音频) ----
     static unsigned long tDiag = 0;
+    static unsigned long loopsDiag = 0, tLoopDiag = 0;
+    loopsDiag++;
     if (now - tDiag >= 5000) {
         tDiag = now;
-        Serial.printf("[DIAG] up=%lus sr=%lu ch=%d run=%d heap=%u\n",
+        float lps = (now != tLoopDiag) ? (loopsDiag * 1000.0f / (float)(now - tLoopDiag)) : 0.0f;
+        tLoopDiag = now;
+        loopsDiag = 0;
+        Serial.printf("[DIAG] up=%lus sr=%lu ch=%d run=%d heap=%u loop=%.0f/s\n",
                       now / 1000, (unsigned long)audio.getSampleRate(),
                       (int)audio.getChannels(), (int)audio.isRunning(),
-                      (unsigned)ESP.getFreeHeap());
+                      (unsigned)ESP.getFreeHeap(), lps);
     }
 
     // 主界面: 推进动画 + 每秒更新时间/信号
@@ -532,14 +537,24 @@ void loop() {
     }
 
     // 诊断条: 把最近一条 audioI2S 状态显示在屏幕底部 (调试 m3u8)
+    // 注意: 必须"内容变化才重绘 + 限速", 否则 m3u8 每 10 秒一条消息会让这条 15 秒窗口
+    //       几乎常亮, 每次 loop 都 fillRect+drawString, 把主循环频率拖到 60Hz 左右,
+    //       进而限制 TS 数据搬运速度 -> 音频欠载变慢。
     if (!configMode && !photoMode && gAudioInfo[0] && (now - gAudioInfoMs < 15000)) {
-        tft.setTextDatum(textdatum_t::top_left);
-        tft.setFont(&fonts::efontCN_16);
-        tft.fillRect(0, SH - 16, SW, 16, TFT_BLACK);
-        tft.setTextColor(TFT_YELLOW, TFT_BLACK);
-        String msg = String(gAudioInfo);
-        if (msg.length() > 40) msg = msg.substring(0, 40);
-        tft.drawString(msg, 2, SH - 16);
+        static char lastDrawn[128] = {0};
+        static unsigned long lastDrawMs = 0;
+        if (strcmp(lastDrawn, gAudioInfo) != 0 && (now - lastDrawMs >= 250)) {
+            lastDrawMs = now;
+            strncpy(lastDrawn, gAudioInfo, sizeof(lastDrawn) - 1);
+            lastDrawn[sizeof(lastDrawn) - 1] = '\0';
+            tft.setTextDatum(textdatum_t::top_left);
+            tft.setFont(&fonts::efontCN_16);
+            tft.fillRect(0, SH - 16, SW, 16, TFT_BLACK);
+            tft.setTextColor(TFT_YELLOW, TFT_BLACK);
+            String msg = String(gAudioInfo);
+            if (msg.length() > 40) msg = msg.substring(0, 40);
+            tft.drawString(msg, 2, SH - 16);
+        }
     }
 }
 

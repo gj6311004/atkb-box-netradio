@@ -146,7 +146,7 @@ void showThemeScreen() {
 static String normalizeUrl(const String& url) {
     String u = url;
     if (u.startsWith("https://piccpndali.v.myalicdn.com/")) {
-        u.replace(0, 8, "http://");   // 前8字符 "https://" -> "http://"
+        u = "http://" + u.substring(8);   // 跳过 "https://" 前8字符
         Serial.printf("[URL] https->http: %s\n", u.c_str());
     }
     return u;

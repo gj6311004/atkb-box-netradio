@@ -49,7 +49,7 @@ static String fmUrl(u32_t id) {
 }
 
 // 内置电台 (前 BUILTIN_COUNT 个, 网页不可删除)
-static const int BUILTIN_COUNT = 20;
+static const int BUILTIN_COUNT = 21;
 static std::vector<RadioItem> radios = {
     {"清晨音乐台",   fmUrl(4915)},
     {"怀旧好声音",   fmUrl(1223)},
@@ -71,6 +71,8 @@ static std::vector<RadioItem> radios = {
     {"唐山音乐广播", fmUrl(4871)},
     {"Nice FM",      fmUrl(20033)},
     {"893音乐广播",  fmUrl(4846)},
+    // HLS/m3u8 测试台 (AAC in TS, 需要 PSRAM)
+    {"CCTV1测试HLS", "https://piccpndali.v.myalicdn.com/audio/cctv1_2.m3u8"},
 };
 int curIndex = 0;
 
@@ -429,7 +431,17 @@ void setup() {
     Serial.println("ATK ESP32S3 BOX NetRadio boot");
 
     initHardware();
-    showSplash("ATK BOX 网络收音机", "正在启动...");
+
+    // PSRAM 自检 (m3u8 播放必需), 开机显示 1.5 秒
+    {
+        bool ps = psramFound();
+        char psBuf[40];
+        if (ps) snprintf(psBuf, sizeof(psBuf), "可用 %dMB", (int)(ESP.getPsramSize()/1024/1024));
+        else    snprintf(psBuf, sizeof(psBuf), "未启用");
+        showSplash("PSRAM 自检", ps ? "已启用" : "未启用(m3u8不可用)", psBuf);
+        Serial.printf("[PSRAM] found=%d size=%d\n", ps, (int)ESP.getPsramSize());
+        delay(1500);
+    }
 
     connectWiFi();
     configTime(8 * 3600, 0, "ntp6.aliyun.com", "cn.ntp.org.cn", "ntp.ntsc.ac.cn");

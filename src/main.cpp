@@ -13,6 +13,7 @@
 #include "wifi_portal.h"      // 轻量 SoftAP 网页配网
 #include "web_admin.h"        // 后台管理网页
 #include "radio_ui.h"         // 动态仪表盘显示层
+#include "photo_viewer.h"     // 网络看图模式
 
 #include <Arduino.h>
 #include <ArduinoOTA.h>
@@ -79,6 +80,8 @@ WiFiPortal portal("ATK-BOX-Setup");
 int screenRotation = ATK_DEFAULT_ROTATION;  // 保留: 沿用已保存的横屏设置, 不再提供调整入口
 int curTheme = 0;                  // 0=仪表盘主题, 1=FM刻度盘主题
 bool configMode = false;           // 主题选择模式 (长按BOOT进入)
+bool photoMode = false;            // 看图模式 (K1+K2 同时按进入)
+PhotoViewer photos;                // 网络看图
 
 // 屏幕常亮: 背光在 atk_io.begin() 时已打开, 之后不再关闭。
 // (自动熄屏功能已移除: 之前的熄屏/唤醒状态机在部分板子上出现按键 toggle 黑屏的怪象)
@@ -182,43 +185,100 @@ void setupBootButton() {
     pinMode(0, INPUT_PULLUP);
 }
 
+// 进入/退出看图模式
+void togglePhotoMode() {
+    if (!photoMode) {
+        // 进入: 停止播放, 抓目录列表, 显示第一张
+        audio.stopSong();                    // 停止电台 (彻底, 避免EOF回调)
+        showSplash("看图模式", "正在获取图片列表...");
+        int n = photos.loadList();
+        if (n <= 0) {
+            showSplash("获取失败", photos.status.c_str(), "双键返回收音机");
+            photoMode = true;                // 仍进入, 允许双键退出
+            return;
+        }
+        photoMode = true;
+        photos.show(0);
+        Serial.printf("[PHOTO] enter, %d images\n", n);
+    } else {
+        // 退出: 恢复仪表盘和播放
+        photoMode = false;
+        ui.redraw();
+        playNext(0);                         // 重新播放当前台
+        Serial.println("[PHOTO] exit");
+    }
+}
+
 void pollXL9555Keys() {
     if (configMode) return;                 // 主题选择模式下忽略 K1/K2
     static bool k1Last = true, k2Last = true;
     static unsigned long k1Press = 0, k2Press = 0;
     static bool k1Long = false, k2Long = false;
     static unsigned long k1Repeat = 0, k2Repeat = 0;
-    bool k1 = atk_io.readInput(XL_P_KEY1);
+    // 双键检测: 两键同时按下持续一段时间即触发, 并抑制本次单键动作
+    static unsigned long comboStart = 0;
+    static bool comboFired = false;
+    static bool comboHandled = false;        // 本次双键按压是否已处理
+    bool k1 = atk_io.readInput(XL_P_KEY1);   // 按下=LOW
     bool k2 = atk_io.readInput(XL_P_KEY2);
     unsigned long now = millis();
 
-    // ---- K1 ----
+    bool bothDown = (!k1 && !k2);
+
+    // ---- 双键同时按下检测 ----
+    if (bothDown) {
+        if (comboStart == 0) { comboStart = now; comboFired = false; comboHandled = false; }
+        if (!comboFired && (now - comboStart) >= 180) {
+            comboFired = true;
+            togglePhotoMode();               // 进入/退出看图模式
+        }
+        k1Last = k1; k2Last = k2;
+        return;                              // 双键时不处理单键
+    } else {
+        // 松开后: 两键都松开才复位 comboFired, 期间抑制单键, 避免误触发翻页
+        comboStart = 0;
+        if (comboFired) {
+            k1Last = k1; k2Last = k2;
+            if (k1 && k2) comboFired = false;
+            return;
+        }
+    }
+
+    // ---- 看图模式: 单键短按翻页 ----
+    if (photoMode) {
+        if (k1 != k1Last && !k1 && !k1Long) {       // K1 按下
+            photos.show(photos.index + 1);
+        }
+        if (k2 != k2Last && !k2 && !k2Long) {       // K2 按下
+            photos.show(photos.index - 1);
+        }
+        k1Last = k1; k2Last = k2;
+        return;
+    }
+
+    // ---- 收音机模式: 原来的单键逻辑 ----
+    // K1
     if (k1 != k1Last) {
-        if (!k1) {                           // 按下
+        if (!k1) {
             k1Press = now; k1Long = false; k1Repeat = now;
-            wakeScreen();
-        } else {                             // 松开
-            if (!k1Long && (now - k1Press) < 1200) playNext(1);  // 短按: 下一台
+        } else {
+            if (!k1Long && (now - k1Press) < 1200) playNext(1);
         }
         k1Last = k1;
     }
-    // K1 长按: 音量+, 每 250ms 加一级
     if (!k1 && k1Press && (now - k1Press) >= 1000) {
         k1Long = true;
         if (now - k1Repeat >= 250) { k1Repeat = now; setVol(1); }
     }
-
-    // ---- K2 ----
+    // K2
     if (k2 != k2Last) {
         if (!k2) {
             k2Press = now; k2Long = false; k2Repeat = now;
-            wakeScreen();
         } else {
-            if (!k2Long && (now - k2Press) < 1200) playNext(-1); // 短按: 上一台
+            if (!k2Long && (now - k2Press) < 1200) playNext(-1);
         }
         k2Last = k2;
     }
-    // K2 长按: 音量-
     if (!k2 && k2Press && (now - k2Press) >= 1000) {
         k2Long = true;
         if (now - k2Repeat >= 250) { k2Repeat = now; setVol(-1); }
@@ -232,8 +292,8 @@ void pollBootButton() {
     bool cur = digitalRead(0);              // 按下=LOW
     unsigned long now = millis();
 
-    // 按住期间持续检测长按 (不依赖松开沿)
-    if (!cur && pressStart && !longFired && (now - pressStart) >= 2000) {
+    // 按住期间持续检测长按 (不依赖松开沿); 看图模式下忽略
+    if (!photoMode && !cur && pressStart && !longFired && (now - pressStart) >= 2000) {
         longFired = true;
         if (!configMode) {
             configMode = true;               // 进入主题选择模式
@@ -321,6 +381,7 @@ void initHardware() {
 
     // 初始化 UI (此时电台列表已完整), 应用保存的主题
     ui.begin(SW, SH, curTheme);
+    photos.begin(SW, SH);                  // 看图模式
     ui.setStation(0, radios.size(), radios.size() ? radios[0].name : "网络电台", true);
     ui.setVolume(curVolume, 21, true);
     ui.setPlaying(false);
@@ -395,9 +456,9 @@ void loop() {
     unsigned long now = millis();
     if (now - t10ms >= 10) { t10ms = now; pollXL9555Keys(); pollBootButton(); }
 
-    // 主界面: 推进动画 + 每秒更新时间/信号 (方向设置模式时不重绘)
-    // 屏幕常亮, 不再有熄屏判断
-    if (!configMode) {
+    // 主界面: 推进动画 + 每秒更新时间/信号
+    // 主题选择模式 / 看图模式时不重绘, 避免覆盖当前画面
+    if (!configMode && !photoMode) {
         ui.tick();
         if (now - t1s >= 1000) {
             t1s = now;
@@ -410,4 +471,4 @@ void loop() {
 
 // ---------- audioI2S 回调 ----------
 void audio_info(const char *info) { Serial.println(info); }
-void audio_eof_mp3(const char *info) { playNext(1); }   // 播放结束自动下一台
+void audio_eof_mp3(const char *info) { if (!photoMode) playNext(1); }  // 播放结束自动下一台(看图模式忽略)

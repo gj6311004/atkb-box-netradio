@@ -47,13 +47,47 @@ PATCH = """uint64_t Audio::m3u8_findMediaSeqInURL(){ // We have no clue what the
 
     char* pEnd;"""
 
-if NEEDLE not in src:
-    if "[PATCH] 优先使用播放列表" in src:
-        print("[patch] already patched, skip")
-        sys.exit(0)
-    print("[patch] WARNING: target not found, patch failed", file=sys.stderr)
+if NEEDLE in src:
+    src = src.replace(NEEDLE, PATCH, 1)
+    print("[patch] patch1 applied")
+elif "[PATCH] 优先使用播放列表" in src:
+    print("[patch] patch1 already applied")
+else:
+    print("[patch] WARNING: patch1 target not found", file=sys.stderr)
     sys.exit(1)
 
-src = src.replace(NEEDLE, PATCH, 1)
+# ---- 补丁2: 分片入队不依赖序号字符串匹配 ----
+# 原逻辑: f_mediaSeq_found 时必须 indexOf(tmp, xMedSeq字符串)>0 才入队;
+# 但直播分片名里数字会跳变, 匹配失败->队列空->返回NULL->停止。
+# 改为和 else 分支一样用 hash 去重, 任何分片都能入队。
+NEEDLE2 = """                if(f_mediaSeq_found){
+                    lltoa(xMedSeq, llasc, 10);
+                    if(indexOf(tmp, llasc) > 0){
+                        m_playlistURL.insert(m_playlistURL.begin(), strdup(tmp));
+                        xMedSeq++;
+                    }
+                }
+                else{ // without mediaSeqNr, with hash"""
+
+PATCH2 = """                if(true){ // [PATCH2] 用hash去重替代序号匹配, 兼容序号跳变的直播流
+                    uint32_t hash = simpleHash(tmp);
+                    bool known = false;
+                    for(int i = 0; i < (int)m_hashQueue.size(); i++){
+                        if(hash == m_hashQueue[i]){ known = true; break; }
+                    }
+                    if(!known){
+                        m_hashQueue.insert(m_hashQueue.begin(), hash);
+                        m_playlistURL.insert(m_playlistURL.begin(), strdup(tmp));
+                    }
+                    if(m_hashQueue.size() > 20) m_hashQueue.pop_back();
+                }
+                else{ // without mediaSeqNr, with hash"""
+
+if NEEDLE2 in src:
+    src = src.replace(NEEDLE2, PATCH2, 1)
+    print("[patch] patch2 applied")
+elif "[PATCH2]" not in src:
+    print("[patch] WARNING: patch2 target not found", file=sys.stderr)
+
 open(path, "w", encoding="utf-8").write(src)
 print("[patch] done")

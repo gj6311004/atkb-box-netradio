@@ -479,8 +479,27 @@ void loop() {
             ui.redraw();                   // 刷新时间显示
         }
     }
+
+    // 诊断条: 把最近一条 audioI2S 状态显示在屏幕底部 (调试 m3u8)
+    if (!configMode && !photoMode && gAudioInfo[0] && (now - gAudioInfoMs < 15000)) {
+        tft.setTextDatum(textdatum_t::top_left);
+        tft.setFont(&fonts::efontCN_16);
+        tft.fillRect(0, SH - 16, SW, 16, TFT_BLACK);
+        tft.setTextColor(TFT_YELLOW, TFT_BLACK);
+        String msg = String(gAudioInfo);
+        if (msg.length() > 40) msg = msg.substring(0, 40);
+        tft.drawString(msg, 2, SH - 16);
+    }
 }
 
 // ---------- audioI2S 回调 ----------
-void audio_info(const char *info) { Serial.println(info); }
+// 诊断: 把库的状态消息存下来显示在屏幕底部 (调试 m3u8 用)
+char gAudioInfo[128] = {0};
+volatile unsigned long gAudioInfoMs = 0;
+void audio_info(const char *info) {
+    Serial.println(info);
+    strncpy(gAudioInfo, info, sizeof(gAudioInfo) - 1);
+    gAudioInfo[sizeof(gAudioInfo) - 1] = '\0';
+    gAudioInfoMs = millis();
+}
 void audio_eof_mp3(const char *info) { if (!photoMode) playNext(1); }  // 播放结束自动下一台(看图模式忽略)

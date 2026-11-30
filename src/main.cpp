@@ -106,6 +106,29 @@ bool          playWanted    = false;
 unsigned long lastPlayReqMs = 0;
 uint8_t       wdRetry       = 0;
 
+// ---------- 软件增益 (数字末级) ----------
+// 日志实测: 解码后峰值 ~31000/32767 (94%), 音量 21/21 时 m_limit=1.0,
+// 也就是说数字侧已经打满 0dBFS —— 再"小"就只能靠放大并削波来硬顶。
+// 这里用库里现成的弱符号钩子 audio_process_i2s (每个样本写 I2S 之前回调),
+// 在最后一级做数字增益, 完全不碰 I2S/时钟配置, 不容易再引入杂音。
+// 增益 100% = 原样; 200% = +6dB; 400% = +12dB (超过满幅会削波)。
+int curGain = 100;                 // 100 ~ 400 (%)
+
+void audio_process_i2s(uint32_t *sample, bool *continueI2S) {
+    (void)continueI2S;
+    if (curGain <= 100) return;    // 不做任何处理, 保持原样(零风险路径)
+
+    int16_t l = (int16_t)(*sample >> 16);
+    int16_t r = (int16_t)(*sample & 0xFFFF);
+    int32_t lo = (int32_t)l * curGain / 100;
+    int32_t ro = (int32_t)r * curGain / 100;
+    if (lo > 32767)  lo = 32767;
+    if (lo < -32768) lo = -32768;
+    if (ro > 32767)  ro = 32767;
+    if (ro < -32768) ro = -32768;
+    *sample = ((uint32_t)(uint16_t)(int16_t)lo << 16) | (uint16_t)(int16_t)ro;
+}
+
 // 保留接口(网页回调/按键会调用), 但不再操作背光, 仅默认重绘
 void wakeScreen() {
     // 屏幕常亮, 无需点亮背光; 不重绘以免打断动画
@@ -200,6 +223,17 @@ void setVolAbsolute(int v) {
 
 void setVol(int offset) {
     setVolAbsolute(curVolume + offset);
+}
+
+// 软件增益 100~400% (网页可调, 存 NVS)
+void setGainAbsolute(int pct) {
+    if (pct < 100) pct = 100;
+    if (pct > 400) pct = 400;
+    curGain = pct;
+    prefs.begin(ADMIN_NS, false);
+    prefs.putInt("gain", curGain);
+    prefs.end();
+    Serial.printf("[AUD] soft gain = %d%%\n", curGain);
 }
 
 void setScreenTimeout(int sec) {
@@ -423,20 +457,28 @@ void initHardware() {
     // 读取音量 (namespace "admin"); 亮屏时间已移除, 屏幕恒常亮
     prefs.begin(ADMIN_NS, false);
     int  storedVol = prefs.getInt("volume", curVolume);
-    bool volFixed  = prefs.getBool("volfix", false);
     curVolume = storedVol;
     if (curVolume < 0 || curVolume > 21) curVolume = 15;
     // 一次性音量修正: 之前存在 NVS 里的音量偏低(每格是平方曲线, 15/21 只有 51% 电平),
     // 这里只修正一次并置标记, 之后用户按 K1/K2 调的档位照旧保存, 不会被每次开机覆盖。
-    if (!volFixed) {
+    // volfix2: 上一版(volfix)已经拉满过一次, 但后来被调回 14 了, 这次再拉满一次。
+    if (!prefs.getBool("volfix2", false)) {
         curVolume = 21;
         prefs.putInt("volume", curVolume);
-        prefs.putBool("volfix", true);
+        prefs.putBool("volfix2", true);
     }
     prefs.end();
     audio.setVolume(curVolume);
     Serial.printf("[AUD] volume stored=%d applied=%d max=%d\n",
                   storedVol, curVolume, (int)audio.maxVolume());
+
+    // 软件增益 (网页可调, 默认 100% = 不处理)
+    prefs.begin(ADMIN_NS, true);
+    curGain = prefs.getInt("gain", 100);
+    prefs.end();
+    if (curGain < 100) curGain = 100;
+    if (curGain > 400) curGain = 400;
+    Serial.printf("[AUD] soft gain = %d%%\n", curGain);
 
     // 载入自定义电台, 接在内置电台后面
     admin.loadCustomStations();
@@ -446,6 +488,8 @@ void initHardware() {
     admin.onVolume  = setVolAbsolute;
     admin.onTimeout = setScreenTimeout;
     admin.onWake    = wakeScreen;
+    admin.onGain    = setGainAbsolute;
+    admin.pGain     = &curGain;
 
     // 初始化 UI (此时电台列表已完整), 应用保存的主题
     ui.begin(SW, SH, curTheme);

@@ -37,6 +37,8 @@ public:
     void (*onVolume)(int) = nullptr;  // 设置音量
     void (*onTimeout)(int) = nullptr; // 设置亮屏时间
     void (*onWake)() = nullptr;       // 唤醒屏幕
+    void (*onGain)(int) = nullptr;    // 设置软件增益 (100~400 %)
+    int *pGain = nullptr;             // 当前软件增益 (由 main 提供地址)
 
     WebServer server{80};
     Preferences prefs;
@@ -78,6 +80,7 @@ public:
     void begin() {
         server.on("/", [this]() { handleRoot(); });
         server.on("/setvol", [this]() { handleSetVol(); });
+        server.on("/gain", [this]() { handleGain(); });
         server.on("/timeout", [this]() { handleTimeout(); });
         server.on("/play", [this]() { handlePlay(); });
         server.on("/add", [this]() { handleAdd(); });
@@ -106,6 +109,17 @@ private:
             if (v < 0) v = 0;
             if (v > 21) v = 21;
             if (onVolume) onVolume(v);
+        }
+        redirectHome();
+    }
+
+    void handleGain() {
+        wake();
+        if (server.hasArg("v")) {
+            int v = server.arg("v").toInt();
+            if (v < 100) v = 100;
+            if (v > 400) v = 400;
+            if (onGain) onGain(v);
         }
         redirectHome();
     }
@@ -209,6 +223,17 @@ private:
           "<div class='small'>当前: ");
         html += String(curVolume);
         html += F(" / 21</div></div>");
+
+        // 软件增益 (数字末级放大, 100%~400%)
+        if (pGain) {
+            html += F("<div class='card'><h3>软件增益（数字放大）</h3>"
+              "<input type='range' min='100' max='400' step='10' value='");
+            html += String(*pGain);
+            html += F("' onchange=\"location='/gain?v='+this.value\">"
+              "<div class='small'>当前: ");
+            html += String(*pGain);
+            html += F("%（100% 为原样，200% = +6dB，400% = +12dB；超过满幅会削波）</div></div>");
+        }
 
         // (自动熄屏功能已移除, 屏幕常亮, 不再显示亮屏时间设置)
 

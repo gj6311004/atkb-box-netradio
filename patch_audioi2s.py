@@ -89,5 +89,17 @@ if NEEDLE2 in src:
 elif "[PATCH2]" not in src:
     print("[patch] WARNING: patch2 target not found", file=sys.stderr)
 
+# ---- 补丁3: MCLK 倍数 128 -> 256 ----
+# 库代码写 MCLK_MULTIPLE_128, 但同行注释写 "mclk = sample_rate * 256",
+# 且小智官方同板型 ES8311 用 I2S_MCLK_MULTIPLE_256。
+# 本板 ES8311 从 BCLK 取时钟(slave), bclk_div=4, 用 256 与之匹配,
+# 修复 AAC(48k)播放音调变低/速度变慢(约0.92倍=44100/48000)。
+cnt = src.count("I2S_MCLK_MULTIPLE_128")
+if cnt:
+    src = src.replace("I2S_MCLK_MULTIPLE_128", "I2S_MCLK_MULTIPLE_256")
+    print(f"[patch] patch3 applied ({cnt} occurrences 128->256)")
+else:
+    print("[patch] patch3: no 128 found (already 256?)")
+
 open(path, "w", encoding="utf-8").write(src)
 print("[patch] done")

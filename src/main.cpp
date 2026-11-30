@@ -99,36 +99,6 @@ char buf[128] = {0};
 char gAudioInfo[128] = {0};
 volatile unsigned long gAudioInfoMs = 0;
 
-// ---------- 播放守护 ----------
-// 流中断时 (m3u8 分片队列耗尽 / 网络掉线) 库只会 stopSong(), 不会自己重连。
-// 这里记住"用户想放音"的意图, 停了就自动重连。
-bool          playWanted    = false;
-unsigned long lastPlayReqMs = 0;
-uint8_t       wdRetry       = 0;
-
-// ---------- 软件增益 (数字末级) ----------
-// 日志实测: 解码后峰值 ~31000/32767 (94%), 音量 21/21 时 m_limit=1.0,
-// 也就是说数字侧已经打满 0dBFS —— 再"小"就只能靠放大并削波来硬顶。
-// 这里用库里现成的弱符号钩子 audio_process_i2s (每个样本写 I2S 之前回调),
-// 在最后一级做数字增益, 完全不碰 I2S/时钟配置, 不容易再引入杂音。
-// 增益 100% = 原样; 200% = +6dB; 400% = +12dB (超过满幅会削波)。
-int curGain = 100;                 // 100 ~ 400 (%)
-
-void audio_process_i2s(uint32_t *sample, bool *continueI2S) {
-    (void)continueI2S;
-    if (curGain <= 100) return;    // 不做任何处理, 保持原样(零风险路径)
-
-    int16_t l = (int16_t)(*sample >> 16);
-    int16_t r = (int16_t)(*sample & 0xFFFF);
-    int32_t lo = (int32_t)l * curGain / 100;
-    int32_t ro = (int32_t)r * curGain / 100;
-    if (lo > 32767)  lo = 32767;
-    if (lo < -32768) lo = -32768;
-    if (ro > 32767)  ro = 32767;
-    if (ro < -32768) ro = -32768;
-    *sample = ((uint32_t)(uint16_t)(int16_t)lo << 16) | (uint16_t)(int16_t)ro;
-}
-
 // 保留接口(网页回调/按键会调用), 但不再操作背光, 仅默认重绘
 void wakeScreen() {
     // 屏幕常亮, 无需点亮背光; 不重绘以免打断动画
@@ -182,13 +152,6 @@ static String normalizeUrl(const String& url) {
     return u;
 }
 
-// 统一入口: 记录播放意图 + 发起连接 (供看门狗重连使用)
-static void startStream(const String &url) {
-    lastPlayReqMs = millis();
-    playWanted    = true;
-    audio.connecttohost(normalizeUrl(url).c_str());
-}
-
 void playNext(int offset) {
     if (radios.empty()) return;
     int total = radios.size();
@@ -196,7 +159,7 @@ void playNext(int offset) {
     if (curIndex >= total) curIndex %= total;
     if (curIndex < 0) curIndex += total;
 
-    startStream(radios[curIndex].url);
+    audio.connecttohost(normalizeUrl(radios[curIndex].url).c_str());
     ui.setStation(curIndex, radios.size(), radios[curIndex].name);
     ui.setPlaying(true);
 }
@@ -205,7 +168,7 @@ void playNext(int offset) {
 void playIndex(int idx) {
     if (idx < 0 || idx >= (int)radios.size()) return;
     curIndex = idx;
-    startStream(radios[curIndex].url);
+    audio.connecttohost(normalizeUrl(radios[curIndex].url).c_str());
     ui.setStation(curIndex, radios.size(), radios[curIndex].name);
     ui.setPlaying(true);
 }
@@ -223,17 +186,6 @@ void setVolAbsolute(int v) {
 
 void setVol(int offset) {
     setVolAbsolute(curVolume + offset);
-}
-
-// 软件增益 100~400% (网页可调, 存 NVS)
-void setGainAbsolute(int pct) {
-    if (pct < 100) pct = 100;
-    if (pct > 400) pct = 400;
-    curGain = pct;
-    prefs.begin(ADMIN_NS, false);
-    prefs.putInt("gain", curGain);
-    prefs.end();
-    Serial.printf("[AUD] soft gain = %d%%\n", curGain);
 }
 
 void setScreenTimeout(int sec) {
@@ -407,31 +359,6 @@ void initHardware() {
     Wire.begin(ATK_I2C_SDA, ATK_I2C_SCL);
     atk_io.begin();                       // 功放 + 背光打开, 探测音频芯片
 
-    // ---- 音频通路自检 (只读, 不改任何寄存器) ----
-    // XL9555 的 P0.5 读出来一直是 0, 所以 ES8311 初始化被跳过。
-    // 这里直接在 I2C 上探一下 0x18 有没有应答, 判断板子到底是
-    // "ES8311 编解码器" 还是 "直连 I2S 功放", 音量问题要靠这个结论定性。
-    {
-        Wire.beginTransmission(ATK_ES8311_ADDR);
-        uint8_t ack = (Wire.endTransmission() == 0) ? 1 : 0;
-        uint8_t r00 = 0, r31 = 0, r32 = 0;
-        if (ack) {
-            uint8_t regs[3] = {0x00, 0x31, 0x32};
-            uint8_t vals[3] = {0, 0, 0};
-            for (int i = 0; i < 3; i++) {
-                Wire.beginTransmission(ATK_ES8311_ADDR);
-                Wire.write(regs[i]);
-                if (Wire.endTransmission(false) == 0 &&
-                    Wire.requestFrom((uint8_t)ATK_ES8311_ADDR, (uint8_t)1) == 1) {
-                    vals[i] = Wire.read();
-                }
-            }
-            r00 = vals[0]; r31 = vals[1]; r32 = vals[2];
-        }
-        Serial.printf("[AUD] XL9555_ES8311=%d  I2C18_ack=%d  reg00=%02X reg31=%02X reg32=%02X\n",
-                      (int)atk_io.hasES8311(), (int)ack, r00, r31, r32);
-    }
-
     // 读取保存的屏幕方向
     prefs.begin("netradio", true);
     screenRotation = prefs.getInt("rotation", ATK_DEFAULT_ROTATION);  // 沿用已保存的横屏
@@ -455,30 +382,11 @@ void initHardware() {
     audio.setPinout(ATK_I2S_BCLK, ATK_I2S_LRC, ATK_I2S_DOUT);
 
     // 读取音量 (namespace "admin"); 亮屏时间已移除, 屏幕恒常亮
-    prefs.begin(ADMIN_NS, false);
-    int  storedVol = prefs.getInt("volume", curVolume);
-    curVolume = storedVol;
-    if (curVolume < 0 || curVolume > 21) curVolume = 15;
-    // 一次性音量修正: 之前存在 NVS 里的音量偏低(每格是平方曲线, 15/21 只有 51% 电平),
-    // 这里只修正一次并置标记, 之后用户按 K1/K2 调的档位照旧保存, 不会被每次开机覆盖。
-    // volfix2: 上一版(volfix)已经拉满过一次, 但后来被调回 14 了, 这次再拉满一次。
-    if (!prefs.getBool("volfix2", false)) {
-        curVolume = 21;
-        prefs.putInt("volume", curVolume);
-        prefs.putBool("volfix2", true);
-    }
-    prefs.end();
-    audio.setVolume(curVolume);
-    Serial.printf("[AUD] volume stored=%d applied=%d max=%d\n",
-                  storedVol, curVolume, (int)audio.maxVolume());
-
-    // 软件增益 (网页可调, 默认 100% = 不处理)
     prefs.begin(ADMIN_NS, true);
-    curGain = prefs.getInt("gain", 100);
+    curVolume = prefs.getInt("volume", curVolume);
     prefs.end();
-    if (curGain < 100) curGain = 100;
-    if (curGain > 400) curGain = 400;
-    Serial.printf("[AUD] soft gain = %d%%\n", curGain);
+    if (curVolume < 0 || curVolume > 21) curVolume = 15;
+    audio.setVolume(curVolume);
 
     // 载入自定义电台, 接在内置电台后面
     admin.loadCustomStations();
@@ -488,8 +396,6 @@ void initHardware() {
     admin.onVolume  = setVolAbsolute;
     admin.onTimeout = setScreenTimeout;
     admin.onWake    = wakeScreen;
-    admin.onGain    = setGainAbsolute;
-    admin.pGain     = &curGain;
 
     // 初始化 UI (此时电台列表已完整), 应用保存的主题
     ui.begin(SW, SH, curTheme);
@@ -578,32 +484,6 @@ void loop() {
     unsigned long now = millis();
     if (now - t10ms >= 10) { t10ms = now; pollXL9555Keys(); pollBootButton(); }
 
-    // ---- 播放守护: 库自己停了(分片队列耗尽/网络掉线)就自动重连 ----
-    if (audio.isRunning()) wdRetry = 0;
-    if (!photoMode && !configMode && playWanted && !audio.isRunning()
-        && (now - lastPlayReqMs > 8000) && wdRetry < 30) {
-        wdRetry++;
-        Serial.printf("[WD] 播放已停止, 自动重连 (%u)\n", wdRetry);
-        lastPlayReqMs = now;
-        audio.connecttohost(normalizeUrl(radios[curIndex].url).c_str());
-        ui.setPlaying(true);
-    }
-
-    // ---- 诊断: 每 5 秒打印一次状态 (不含任何引脚操作, 不影响音频) ----
-    static unsigned long tDiag = 0;
-    static unsigned long loopsDiag = 0, tLoopDiag = 0;
-    loopsDiag++;
-    if (now - tDiag >= 5000) {
-        tDiag = now;
-        float lps = (now != tLoopDiag) ? (loopsDiag * 1000.0f / (float)(now - tLoopDiag)) : 0.0f;
-        tLoopDiag = now;
-        loopsDiag = 0;
-        Serial.printf("[DIAG] up=%lus sr=%lu ch=%d run=%d heap=%u loop=%.0f/s\n",
-                      now / 1000, (unsigned long)audio.getSampleRate(),
-                      (int)audio.getChannels(), (int)audio.isRunning(),
-                      (unsigned)ESP.getFreeHeap(), lps);
-    }
-
     // 主界面: 推进动画 + 每秒更新时间/信号
     // 主题选择模式 / 看图模式时不重绘, 避免覆盖当前画面
     if (!configMode && !photoMode) {
@@ -617,31 +497,21 @@ void loop() {
     }
 
     // 诊断条: 把最近一条 audioI2S 状态显示在屏幕底部 (调试 m3u8)
-    // 注意: 必须"内容变化才重绘 + 限速", 否则 m3u8 每 10 秒一条消息会让这条 15 秒窗口
-    //       几乎常亮, 每次 loop 都 fillRect+drawString, 把主循环频率拖到 60Hz 左右,
-    //       进而限制 TS 数据搬运速度 -> 音频欠载变慢。
     if (!configMode && !photoMode && gAudioInfo[0] && (now - gAudioInfoMs < 15000)) {
-        static char lastDrawn[128] = {0};
-        static unsigned long lastDrawMs = 0;
-        if (strcmp(lastDrawn, gAudioInfo) != 0 && (now - lastDrawMs >= 250)) {
-            lastDrawMs = now;
-            strncpy(lastDrawn, gAudioInfo, sizeof(lastDrawn) - 1);
-            lastDrawn[sizeof(lastDrawn) - 1] = '\0';
-            tft.setTextDatum(textdatum_t::top_left);
-            tft.setFont(&fonts::efontCN_16);
-            tft.fillRect(0, SH - 16, SW, 16, TFT_BLACK);
-            tft.setTextColor(TFT_YELLOW, TFT_BLACK);
-            String msg = String(gAudioInfo);
-            if (msg.length() > 40) msg = msg.substring(0, 40);
-            tft.drawString(msg, 2, SH - 16);
-        }
+        tft.setTextDatum(textdatum_t::top_left);
+        tft.setFont(&fonts::efontCN_16);
+        tft.fillRect(0, SH - 16, SW, 16, TFT_BLACK);
+        tft.setTextColor(TFT_YELLOW, TFT_BLACK);
+        String msg = String(gAudioInfo);
+        if (msg.length() > 40) msg = msg.substring(0, 40);
+        tft.drawString(msg, 2, SH - 16);
     }
 }
 
 // ---------- audioI2S 回调 ----------
 // 诊断: 把库的状态消息存下来显示在屏幕底部 (调试 m3u8 用)
 void audio_info(const char *info) {
-    Serial.printf("[%lus] %s\n", (unsigned long)(millis() / 1000), info);  // 带时间戳, 便于算每段耗时
+    Serial.println(info);
     strncpy(gAudioInfo, info, sizeof(gAudioInfo) - 1);
     gAudioInfo[sizeof(gAudioInfo) - 1] = '\0';
     gAudioInfoMs = millis();

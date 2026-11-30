@@ -174,5 +174,45 @@ elif "[patch6]" in src or "sr_e2" in src:
 else:
     print("[patch] WARNING: patch6 target not found", file=sys.stderr)
 
+# ---- 补丁7: 统计真实输出帧率 ----
+# playSample() 每帧都 i2s_channel_write(...,4字节,timeout=0), 能否写进去由 DMA 空位决定,
+# 也就是由 LRCK 节奏决定。统计"每秒成功写入的帧数"就等于真实采样率,
+# 与 getSampleRate()(配置值) 对比即可判断 I2S 时钟到底切没切过去。
+# 纯软件计数, 不碰任何引脚, 不会引入杂音。
+NEEDLE7 = """    if(m_i2s_bytesWritten < 4) { // no more space in dma buffer  --> break and try it later
+        return false;
+    }
+    return true;"""
+
+PATCH7 = """    if(m_i2s_bytesWritten < 4) { // no more space in dma buffer  --> break and try it later
+        return false;
+    }
+    // [PATCH7] 统计实际输出帧率(受 DMA/LRCK 节奏约束)
+    {
+        static uint32_t p7_frames = 0;
+        static uint32_t p7_t0 = 0;
+        p7_frames++;
+        if((p7_frames & 0x0FFF) == 0) {
+            uint32_t p7_now = millis();
+            if(p7_t0 == 0) p7_t0 = p7_now;
+            if(p7_now - p7_t0 >= 5000) {
+                AUDIO_INFO("i2s out %lu Hz (cfg %lu)",
+                           (long unsigned int)((uint64_t)p7_frames * 1000 / (p7_now - p7_t0)),
+                           (long unsigned int)getSampleRate());
+                p7_frames = 0;
+                p7_t0 = p7_now;
+            }
+        }
+    }
+    return true;"""
+
+if "[PATCH7]" in src:
+    print("[patch] patch7 already applied")
+elif NEEDLE7 in src:
+    src = src.replace(NEEDLE7, PATCH7, 1)
+    print("[patch] patch7 applied")
+else:
+    print("[patch] WARNING: patch7 target not found", file=sys.stderr)
+
 open(path, "w", encoding="utf-8").write(src)
 print("[patch] done")

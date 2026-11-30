@@ -20,7 +20,6 @@
 #include <Audio.h>
 #include <WiFi.h>
 #include <Preferences.h>
-#include "driver/gpio.h"       // 时钟诊断: gpio_set_direction
 
 // ---------- 板级对象 ----------
 XL9555 atk_io;
@@ -99,13 +98,6 @@ char buf[128] = {0};
 // 诊断: audioI2S 状态消息 (回调写入, loop 显示到屏幕底部)
 char gAudioInfo[128] = {0};
 volatile unsigned long gAudioInfoMs = 0;
-
-// ---------- 时钟诊断 ----------
-// 在 LRC 引脚上数上升沿, 得到 I2S 真实输出的帧率 (应等于采样率)。
-// 用于区分 "库报告的采样率" 与 "硬件实际时钟" —— 若两者不一致, 声音就会变调/变速。
-#define DIAG_LRCK 1
-volatile uint32_t gLrcEdges = 0;
-void IRAM_ATTR lrcEdgeISR() { gLrcEdges++; }
 
 // ---------- 播放守护 ----------
 // 流中断时 (m3u8 分片队列耗尽 / 网络掉线) 库只会 stopSong(), 不会自己重连。
@@ -403,13 +395,6 @@ void initHardware() {
     // ESP32-audioI2S: BCLK / LRC / DOUT
     audio.setPinout(ATK_I2S_BCLK, ATK_I2S_LRC, ATK_I2S_DOUT);
 
-#if DIAG_LRCK
-    // 时钟诊断: LRC 由 I2S 外设输出, 这里保留输出能力的同时打开输入采样,
-    // 用上升沿中断统帧率。输入输出同开不会影响 I2S 输出波形。
-    gpio_set_direction((gpio_num_t)ATK_I2S_LRC, GPIO_MODE_INPUT_OUTPUT);
-    attachInterrupt(digitalPinToInterrupt(ATK_I2S_LRC), lrcEdgeISR, RISING);
-#endif
-
     // 读取音量 (namespace "admin"); 亮屏时间已移除, 屏幕恒常亮
     prefs.begin(ADMIN_NS, true);
     curVolume = prefs.getInt("volume", curVolume);
@@ -524,22 +509,15 @@ void loop() {
         ui.setPlaying(true);
     }
 
-#if DIAG_LRCK
-    // ---- 诊断: 每 5 秒打印实际采样率(数LRC上升沿) vs 库报告的采样率 ----
+    // ---- 诊断: 每 5 秒打印一次状态 (不含任何引脚操作, 不影响音频) ----
     static unsigned long tDiag = 0;
-    static uint32_t      tDiagEdges = 0;
     if (now - tDiag >= 5000) {
-        uint32_t e = gLrcEdges;
-        float    secs = (now - tDiag) / 1000.0f;
-        uint32_t lrck = secs > 0.2f ? (uint32_t)((e - tDiagEdges) / secs) : 0;
-        Serial.printf("[DIAG] up=%lus sr=%lu ch=%d run=%d lrck=%luHz heap=%u\n",
+        tDiag = now;
+        Serial.printf("[DIAG] up=%lus sr=%lu ch=%d run=%d heap=%u\n",
                       now / 1000, (unsigned long)audio.getSampleRate(),
                       (int)audio.getChannels(), (int)audio.isRunning(),
-                      (unsigned long)lrck, (unsigned)ESP.getFreeHeap());
-        tDiag = now;
-        tDiagEdges = e;
+                      (unsigned)ESP.getFreeHeap());
     }
-#endif
 
     // 主界面: 推进动画 + 每秒更新时间/信号
     // 主题选择模式 / 看图模式时不重绘, 避免覆盖当前画面

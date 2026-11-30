@@ -34,6 +34,13 @@ jobs:
           key: ${{ runner.os }}-pio-${{ hashFiles('platformio.ini') }}
           restore-keys: ${{ runner.os }}-pio-
 
+      # 先安装依赖库, 再给 audioI2S 打补丁(修复单分片m3u8直播流播一会儿就停止)
+      - name: 安装依赖库
+        run: pio pkg install -e atkb-box
+
+      - name: 补丁 audioI2S (m3u8 单分片直播流)
+        run: python patch_audioi2s.py
+
       - name: 编译固件
         run: pio run -e atkb-box
 

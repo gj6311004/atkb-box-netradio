@@ -101,5 +101,55 @@ if cnt:
 else:
     print("[patch] patch3: no 128 found (already 256?)")
 
+# ---- 补丁4: 记住 m3u8 播放列表地址 ----
+# 媒体播放列表(没有 #EXT-X-STREAM-INF)时 m_lastM3U8host 只在 m3u8redirection()
+# 里赋值, 一直是 NULL。分片队列耗尽后上游 httpPrint(NULL) 就打印
+# "Hostaddress is empty" 并 stopSong()。这里在第一次解析时把地址记下来。
+NEEDLE4 = """    if(m_f_firstM3U8call){
+        m_f_firstM3U8call = false;
+        xMedSeq = 0;
+        f_mediaSeq_found = false;
+    }"""
+
+PATCH4 = """    if(m_f_firstM3U8call){
+        m_f_firstM3U8call = false;
+        xMedSeq = 0;
+        f_mediaSeq_found = false;
+    }
+    // [PATCH4] 记录播放列表地址(仅媒体播放列表, 无 STREAM-INF 时 m_lastM3U8host 一直为空)
+    if(!m_lastM3U8host && m_lastHost && indexOf(m_lastHost, ".m3u8") > 0){
+        m_lastM3U8host = strdup(m_lastHost);
+    }"""
+
+if "[PATCH4]" in src:
+    print("[patch] patch4 already applied")
+elif NEEDLE4 in src:
+    src = src.replace(NEEDLE4, PATCH4, 1)
+    print("[patch] patch4 applied")
+else:
+    print("[patch] WARNING: patch4 target not found", file=sys.stderr)
+
+# ---- 补丁5: 播放列表响应的 content-type 不能沿用上一段的 AAC 解码器 ----
+# 分片队列耗尽后库会 httpPrint(播放列表地址) 重新拉取, 但此时 m_codec 仍是
+# CODEC_AAC, parseHttpResponseHeader 的 lastToDo 判定 `m_codec != CODEC_NONE`
+# 会把播放列表文本当成音频数据喂给 TS 解析器, 于是播 40 秒就"卡死/断开"。
+# 在 CT_M3U8 分支把 m_codec 复位, 重新进入 AUDIO_PLAYLISTINIT。
+NEEDLE5 = """        case CT_M3U8:
+            m_playlistFormat = FORMAT_M3U8;
+            break;"""
+
+PATCH5 = """        case CT_M3U8:
+            m_playlistFormat = FORMAT_M3U8;
+            m_codec = CODEC_NONE;   // [PATCH5] 这是播放列表, 不是音频数据
+            break;"""
+
+if NEEDLE5 in src:
+    src = src.replace(NEEDLE5, PATCH5, 1)
+    print("[patch] patch5 applied")
+elif "[PATCH5]" in src:
+    print("[patch] patch5 already applied")
+else:
+    print("[patch] WARNING: patch5 target not found", file=sys.stderr)
+
 open(path, "w", encoding="utf-8").write(src)
 print("[patch] done")

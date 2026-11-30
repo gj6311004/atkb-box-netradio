@@ -20,6 +20,7 @@
 #include <Audio.h>
 #include <WiFi.h>
 #include <Preferences.h>
+#include "driver/gpio.h"       // 时钟诊断: gpio_set_direction
 
 // ---------- 板级对象 ----------
 XL9555 atk_io;
@@ -99,6 +100,20 @@ char buf[128] = {0};
 char gAudioInfo[128] = {0};
 volatile unsigned long gAudioInfoMs = 0;
 
+// ---------- 时钟诊断 ----------
+// 在 LRC 引脚上数上升沿, 得到 I2S 真实输出的帧率 (应等于采样率)。
+// 用于区分 "库报告的采样率" 与 "硬件实际时钟" —— 若两者不一致, 声音就会变调/变速。
+#define DIAG_LRCK 1
+volatile uint32_t gLrcEdges = 0;
+void IRAM_ATTR lrcEdgeISR() { gLrcEdges++; }
+
+// ---------- 播放守护 ----------
+// 流中断时 (m3u8 分片队列耗尽 / 网络掉线) 库只会 stopSong(), 不会自己重连。
+// 这里记住"用户想放音"的意图, 停了就自动重连。
+bool          playWanted    = false;
+unsigned long lastPlayReqMs = 0;
+uint8_t       wdRetry       = 0;
+
 // 保留接口(网页回调/按键会调用), 但不再操作背光, 仅默认重绘
 void wakeScreen() {
     // 屏幕常亮, 无需点亮背光; 不重绘以免打断动画
@@ -152,6 +167,13 @@ static String normalizeUrl(const String& url) {
     return u;
 }
 
+// 统一入口: 记录播放意图 + 发起连接 (供看门狗重连使用)
+static void startStream(const String &url) {
+    lastPlayReqMs = millis();
+    playWanted    = true;
+    audio.connecttohost(normalizeUrl(url).c_str());
+}
+
 void playNext(int offset) {
     if (radios.empty()) return;
     int total = radios.size();
@@ -159,7 +181,7 @@ void playNext(int offset) {
     if (curIndex >= total) curIndex %= total;
     if (curIndex < 0) curIndex += total;
 
-    audio.connecttohost(normalizeUrl(radios[curIndex].url).c_str());
+    startStream(radios[curIndex].url);
     ui.setStation(curIndex, radios.size(), radios[curIndex].name);
     ui.setPlaying(true);
 }
@@ -168,7 +190,7 @@ void playNext(int offset) {
 void playIndex(int idx) {
     if (idx < 0 || idx >= (int)radios.size()) return;
     curIndex = idx;
-    audio.connecttohost(normalizeUrl(radios[curIndex].url).c_str());
+    startStream(radios[curIndex].url);
     ui.setStation(curIndex, radios.size(), radios[curIndex].name);
     ui.setPlaying(true);
 }
@@ -381,6 +403,13 @@ void initHardware() {
     // ESP32-audioI2S: BCLK / LRC / DOUT
     audio.setPinout(ATK_I2S_BCLK, ATK_I2S_LRC, ATK_I2S_DOUT);
 
+#if DIAG_LRCK
+    // 时钟诊断: LRC 由 I2S 外设输出, 这里保留输出能力的同时打开输入采样,
+    // 用上升沿中断统帧率。输入输出同开不会影响 I2S 输出波形。
+    gpio_set_direction((gpio_num_t)ATK_I2S_LRC, GPIO_MODE_INPUT_OUTPUT);
+    attachInterrupt(digitalPinToInterrupt(ATK_I2S_LRC), lrcEdgeISR, RISING);
+#endif
+
     // 读取音量 (namespace "admin"); 亮屏时间已移除, 屏幕恒常亮
     prefs.begin(ADMIN_NS, true);
     curVolume = prefs.getInt("volume", curVolume);
@@ -484,6 +513,34 @@ void loop() {
     unsigned long now = millis();
     if (now - t10ms >= 10) { t10ms = now; pollXL9555Keys(); pollBootButton(); }
 
+    // ---- 播放守护: 库自己停了(分片队列耗尽/网络掉线)就自动重连 ----
+    if (audio.isRunning()) wdRetry = 0;
+    if (!photoMode && !configMode && playWanted && !audio.isRunning()
+        && (now - lastPlayReqMs > 8000) && wdRetry < 30) {
+        wdRetry++;
+        Serial.printf("[WD] 播放已停止, 自动重连 (%u)\n", wdRetry);
+        lastPlayReqMs = now;
+        audio.connecttohost(normalizeUrl(radios[curIndex].url).c_str());
+        ui.setPlaying(true);
+    }
+
+#if DIAG_LRCK
+    // ---- 诊断: 每 5 秒打印实际采样率(数LRC上升沿) vs 库报告的采样率 ----
+    static unsigned long tDiag = 0;
+    static uint32_t      tDiagEdges = 0;
+    if (now - tDiag >= 5000) {
+        uint32_t e = gLrcEdges;
+        float    secs = (now - tDiag) / 1000.0f;
+        uint32_t lrck = secs > 0.2f ? (uint32_t)((e - tDiagEdges) / secs) : 0;
+        Serial.printf("[DIAG] up=%lus sr=%lu ch=%d run=%d lrck=%luHz heap=%u\n",
+                      now / 1000, (unsigned long)audio.getSampleRate(),
+                      (int)audio.getChannels(), (int)audio.isRunning(),
+                      (unsigned long)lrck, (unsigned)ESP.getFreeHeap());
+        tDiag = now;
+        tDiagEdges = e;
+    }
+#endif
+
     // 主界面: 推进动画 + 每秒更新时间/信号
     // 主题选择模式 / 看图模式时不重绘, 避免覆盖当前画面
     if (!configMode && !photoMode) {
@@ -511,7 +568,7 @@ void loop() {
 // ---------- audioI2S 回调 ----------
 // 诊断: 把库的状态消息存下来显示在屏幕底部 (调试 m3u8 用)
 void audio_info(const char *info) {
-    Serial.println(info);
+    Serial.printf("[%lus] %s\n", (unsigned long)(millis() / 1000), info);  // 带时间戳, 便于算每段耗时
     strncpy(gAudioInfo, info, sizeof(gAudioInfo) - 1);
     gAudioInfo[sizeof(gAudioInfo) - 1] = '\0';
     gAudioInfoMs = millis();

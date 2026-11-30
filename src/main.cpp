@@ -141,6 +141,17 @@ void showThemeScreen() {
 // ============================================================
 // 播放控制
 // ============================================================
+// URL 规范化: 该 CDN 的 https 在 ESP32 上 TLS 握手因内存不足失败, 而 http 可用。
+// 无论地址来自内置列表还是用户手动添加(NVS), 都强制把它转成 http。
+static String normalizeUrl(const String& url) {
+    String u = url;
+    if (u.startsWith("https://piccpndali.v.myalicdn.com/")) {
+        u.replace(0, 8, "http://");   // 前8字符 "https://" -> "http://"
+        Serial.printf("[URL] https->http: %s\n", u.c_str());
+    }
+    return u;
+}
+
 void playNext(int offset) {
     if (radios.empty()) return;
     int total = radios.size();
@@ -148,7 +159,7 @@ void playNext(int offset) {
     if (curIndex >= total) curIndex %= total;
     if (curIndex < 0) curIndex += total;
 
-    audio.connecttohost(radios[curIndex].url.c_str());
+    audio.connecttohost(normalizeUrl(radios[curIndex].url).c_str());
     ui.setStation(curIndex, radios.size(), radios[curIndex].name);
     ui.setPlaying(true);
 }
@@ -157,7 +168,7 @@ void playNext(int offset) {
 void playIndex(int idx) {
     if (idx < 0 || idx >= (int)radios.size()) return;
     curIndex = idx;
-    audio.connecttohost(radios[curIndex].url.c_str());
+    audio.connecttohost(normalizeUrl(radios[curIndex].url).c_str());
     ui.setStation(curIndex, radios.size(), radios[curIndex].name);
     ui.setPlaying(true);
 }

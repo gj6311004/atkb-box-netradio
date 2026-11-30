@@ -94,6 +94,10 @@ WebAdmin admin(radios, curVolume, curIndex, screenTimeout, BUILTIN_COUNT);
 long t1s = 0, t10ms = 0;
 char buf[128] = {0};
 
+// 诊断: audioI2S 状态消息 (回调写入, loop 显示到屏幕底部)
+char gAudioInfo[128] = {0};
+volatile unsigned long gAudioInfoMs = 0;
+
 // 保留接口(网页回调/按键会调用), 但不再操作背光, 仅默认重绘
 void wakeScreen() {
     // 屏幕常亮, 无需点亮背光; 不重绘以免打断动画
@@ -494,8 +498,6 @@ void loop() {
 
 // ---------- audioI2S 回调 ----------
 // 诊断: 把库的状态消息存下来显示在屏幕底部 (调试 m3u8 用)
-char gAudioInfo[128] = {0};
-volatile unsigned long gAudioInfoMs = 0;
 void audio_info(const char *info) {
     Serial.println(info);
     strncpy(gAudioInfo, info, sizeof(gAudioInfo) - 1);

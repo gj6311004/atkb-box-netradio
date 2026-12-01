@@ -99,6 +99,13 @@ char buf[128] = {0};
 char gAudioInfo[128] = {0};
 volatile unsigned long gAudioInfoMs = 0;
 
+// ---------- 播放守护 ----------
+// 流中断时 (m3u8 分片队列耗尽 / 网络掉线) 库只会 stopSong(), 不会自己重连。
+// 这里记住"用户想放音"的意图, 停了就自动重连。
+bool          playWanted    = false;
+unsigned long lastPlayReqMs = 0;
+uint8_t       wdRetry       = 0;
+
 // 保留接口(网页回调/按键会调用), 但不再操作背光, 仅默认重绘
 void wakeScreen() {
     // 屏幕常亮, 无需点亮背光; 不重绘以免打断动画
@@ -152,6 +159,13 @@ static String normalizeUrl(const String& url) {
     return u;
 }
 
+// 统一入口: 记录播放意图 + 发起连接 (供看门狗重连使用)
+static void startStream(const String &url) {
+    lastPlayReqMs = millis();
+    playWanted    = true;
+    audio.connecttohost(normalizeUrl(url).c_str());
+}
+
 void playNext(int offset) {
     if (radios.empty()) return;
     int total = radios.size();
@@ -159,7 +173,7 @@ void playNext(int offset) {
     if (curIndex >= total) curIndex %= total;
     if (curIndex < 0) curIndex += total;
 
-    audio.connecttohost(normalizeUrl(radios[curIndex].url).c_str());
+    startStream(radios[curIndex].url);
     ui.setStation(curIndex, radios.size(), radios[curIndex].name);
     ui.setPlaying(true);
 }
@@ -168,7 +182,7 @@ void playNext(int offset) {
 void playIndex(int idx) {
     if (idx < 0 || idx >= (int)radios.size()) return;
     curIndex = idx;
-    audio.connecttohost(normalizeUrl(radios[curIndex].url).c_str());
+    startStream(radios[curIndex].url);
     ui.setStation(curIndex, radios.size(), radios[curIndex].name);
     ui.setPlaying(true);
 }
@@ -484,6 +498,32 @@ void loop() {
     unsigned long now = millis();
     if (now - t10ms >= 10) { t10ms = now; pollXL9555Keys(); pollBootButton(); }
 
+    // ---- 播放守护: 库自己停了(分片队列耗尽/网络掉线)就自动重连 ----
+    if (audio.isRunning()) wdRetry = 0;
+    if (!photoMode && !configMode && playWanted && !audio.isRunning()
+        && (now - lastPlayReqMs > 8000) && wdRetry < 30) {
+        wdRetry++;
+        Serial.printf("[WD] 播放已停止, 自动重连 (%u)\n", wdRetry);
+        lastPlayReqMs = now;
+        audio.connecttohost(normalizeUrl(radios[curIndex].url).c_str());
+        ui.setPlaying(true);
+    }
+
+    // ---- 诊断: 每 5 秒打印一次状态 (不含任何引脚操作, 不影响音频) ----
+    static unsigned long tDiag = 0;
+    static unsigned long loopsDiag = 0, tLoopDiag = 0;
+    loopsDiag++;
+    if (now - tDiag >= 5000) {
+        tDiag = now;
+        float lps = (now != tLoopDiag) ? (loopsDiag * 1000.0f / (float)(now - tLoopDiag)) : 0.0f;
+        tLoopDiag = now;
+        loopsDiag = 0;
+        Serial.printf("[DIAG] up=%lus sr=%lu ch=%d run=%d heap=%u loop=%.0f/s\n",
+                      now / 1000, (unsigned long)audio.getSampleRate(),
+                      (int)audio.getChannels(), (int)audio.isRunning(),
+                      (unsigned)ESP.getFreeHeap(), lps);
+    }
+
     // 主界面: 推进动画 + 每秒更新时间/信号
     // 主题选择模式 / 看图模式时不重绘, 避免覆盖当前画面
     if (!configMode && !photoMode) {
@@ -497,21 +537,31 @@ void loop() {
     }
 
     // 诊断条: 把最近一条 audioI2S 状态显示在屏幕底部 (调试 m3u8)
+    // 注意: 必须"内容变化才重绘 + 限速", 否则 m3u8 每 10 秒一条消息会让这条 15 秒窗口
+    //       几乎常亮, 每次 loop 都 fillRect+drawString, 把主循环频率拖到 60Hz 左右,
+    //       进而限制 TS 数据搬运速度 -> 音频欠载变慢。
     if (!configMode && !photoMode && gAudioInfo[0] && (now - gAudioInfoMs < 15000)) {
-        tft.setTextDatum(textdatum_t::top_left);
-        tft.setFont(&fonts::efontCN_16);
-        tft.fillRect(0, SH - 16, SW, 16, TFT_BLACK);
-        tft.setTextColor(TFT_YELLOW, TFT_BLACK);
-        String msg = String(gAudioInfo);
-        if (msg.length() > 40) msg = msg.substring(0, 40);
-        tft.drawString(msg, 2, SH - 16);
+        static char lastDrawn[128] = {0};
+        static unsigned long lastDrawMs = 0;
+        if (strcmp(lastDrawn, gAudioInfo) != 0 && (now - lastDrawMs >= 250)) {
+            lastDrawMs = now;
+            strncpy(lastDrawn, gAudioInfo, sizeof(lastDrawn) - 1);
+            lastDrawn[sizeof(lastDrawn) - 1] = '\0';
+            tft.setTextDatum(textdatum_t::top_left);
+            tft.setFont(&fonts::efontCN_16);
+            tft.fillRect(0, SH - 16, SW, 16, TFT_BLACK);
+            tft.setTextColor(TFT_YELLOW, TFT_BLACK);
+            String msg = String(gAudioInfo);
+            if (msg.length() > 40) msg = msg.substring(0, 40);
+            tft.drawString(msg, 2, SH - 16);
+        }
     }
 }
 
 // ---------- audioI2S 回调 ----------
 // 诊断: 把库的状态消息存下来显示在屏幕底部 (调试 m3u8 用)
 void audio_info(const char *info) {
-    Serial.println(info);
+    Serial.printf("[%lus] %s\n", (unsigned long)(millis() / 1000), info);  // 带时间戳, 便于算每段耗时
     strncpy(gAudioInfo, info, sizeof(gAudioInfo) - 1);
     gAudioInfo[sizeof(gAudioInfo) - 1] = '\0';
     gAudioInfoMs = millis();
